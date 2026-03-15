@@ -1,0 +1,31 @@
+{
+  "entries": [
+    {
+      "id": 1,
+      "userId": "demo-user-123",
+      "ambience": "ocean",
+      "text": "I felt a sense of calm",
+      "emotion": "calm",
+      "keywords": [
+        "sense"
+      ],
+      "summary": "User experienced calm feelings during the session",
+      "createdAt": "2026-03-15T10:53:46.065Z"
+    },
+    {
+      "id": 2,
+      "userId": "demo-user-123",
+      "ambience": "forest",
+      "text": "I feel refreshed whenever i listen to this music. I love it.",
+      "emotion": "neutral",
+      "keywords": [
+        "refreshed",
+        "whenever",
+        "listen",
+        "music"
+      ],
+      "summary": "User experienced neutral feelings during the session",
+      "createdAt": "2026-03-15T10:54:51.245Z"
+    }
+  ]
+}

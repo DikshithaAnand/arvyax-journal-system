@@ -1,0 +1,366 @@
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const rateLimit = require('express-rate-limit');
+const Database = require('better-sqlite3');
+const NodeCache = require('node-cache');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// Initialize SQLite database
+const db = new Database('journal.db');
+
+// Initialize cache (TTL: 1 hour)
+const cache = new NodeCache({ stdTTL: 3600 });
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100 // limit each IP to 100 requests per windowMs
+});
+app.use('/api/', limiter);
+
+// Initialize database schema
+db.exec(`
+  CREATE TABLE IF NOT EXISTS journal_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    userId TEXT NOT NULL,
+    ambience TEXT NOT NULL,
+    text TEXT NOT NULL,
+    emotion TEXT,
+    keywords TEXT,
+    summary TEXT,
+    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  
+  CREATE INDEX IF NOT EXISTS idx_userId ON journal_entries(userId);
+  CREATE INDEX IF NOT EXISTS idx_createdAt ON journal_entries(createdAt);
+`);
+
+// ============================================
+// LLM Integration (Using Claude API)
+// ============================================
+
+async function analyzeEmotionWithLLM(text) {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  
+  if (!apiKey) {
+    // Fallback to rule-based analysis if no API key
+    return fallbackAnalysis(text);
+  }
+
+  try {
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-haiku-20241022',
+        max_tokens: 500,
+        messages: [{
+          role: 'user',
+          content: `Analyze the emotional content of this journal entry and provide a structured response.
+
+Journal Entry: "${text}"
+
+Respond ONLY with a JSON object in this exact format (no markdown, no backticks):
+{
+  "emotion": "single word emotion like calm, anxious, happy, sad, peaceful, stressed, etc.",
+  "keywords": ["3-5 relevant keywords from the text"],
+  "summary": "One sentence summary of the user's experience"
+}`
+        }]
+      })
+    });
+
+    if (!response.ok) {
+      console.error('LLM API error:', response.status);
+      return fallbackAnalysis(text);
+    }
+
+    const data = await response.json();
+    const content = data.content[0].text;
+    
+    // Parse the JSON response
+    const cleaned = content.replace(/```json|```/g, '').trim();
+    const analysis = JSON.parse(cleaned);
+    
+    return analysis;
+  } catch (error) {
+    console.error('Error calling LLM API:', error.message);
+    return fallbackAnalysis(text);
+  }
+}
+
+// Fallback rule-based analysis
+function fallbackAnalysis(text) {
+  const lowerText = text.toLowerCase();
+  
+  // Simple emotion detection
+  let emotion = 'neutral';
+  if (lowerText.match(/calm|peace|relax|serene|tranquil/)) emotion = 'calm';
+  else if (lowerText.match(/happy|joy|great|wonderful|amazing/)) emotion = 'happy';
+  else if (lowerText.match(/sad|down|depressed|unhappy/)) emotion = 'sad';
+  else if (lowerText.match(/anxious|worried|stress|nervous/)) emotion = 'anxious';
+  else if (lowerText.match(/angry|frustrated|annoyed/)) emotion = 'angry';
+  
+  // Extract keywords (simple word frequency)
+  const words = text.toLowerCase()
+    .replace(/[^\w\s]/g, '')
+    .split(/\s+/)
+    .filter(word => word.length > 4);
+  const keywords = [...new Set(words)].slice(0, 5);
+  
+  const summary = `User experienced ${emotion} feelings during the session`;
+  
+  return { emotion, keywords, summary };
+}
+
+// ============================================
+// API ENDPOINTS
+// ============================================
+
+// 1. Create Journal Entry
+app.post('/api/journal', async (req, res) => {
+  try {
+    const { userId, ambience, text } = req.body;
+    
+    if (!userId || !ambience || !text) {
+      return res.status(400).json({ 
+        error: 'Missing required fields: userId, ambience, text' 
+      });
+    }
+
+    // Analyze emotion immediately (async but don't wait for result)
+    analyzeEmotionWithLLM(text).then(analysis => {
+      const updateStmt = db.prepare(`
+        UPDATE journal_entries 
+        SET emotion = ?, keywords = ?, summary = ?
+        WHERE id = ?
+      `);
+      updateStmt.run(
+        analysis.emotion,
+        JSON.stringify(analysis.keywords),
+        analysis.summary,
+        entryId
+      );
+      
+      // Invalidate cache for this user
+      cache.del(`entries_${userId}`);
+      cache.del(`insights_${userId}`);
+    }).catch(err => {
+      console.error('Background analysis error:', err);
+    });
+
+    const stmt = db.prepare(`
+      INSERT INTO journal_entries (userId, ambience, text)
+      VALUES (?, ?, ?)
+    `);
+    
+    const result = stmt.run(userId, ambience, text);
+    const entryId = result.lastInsertRowid;
+    
+    res.status(201).json({
+      id: entryId,
+      userId,
+      ambience,
+      text,
+      message: 'Journal entry created successfully'
+    });
+  } catch (error) {
+    console.error('Error creating journal entry:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// 2. Get All Entries for User
+app.get('/api/journal/:userId', (req, res) => {
+  try {
+    const { userId } = req.params;
+    
+    // Check cache first
+    const cacheKey = `entries_${userId}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+    
+    const stmt = db.prepare(`
+      SELECT id, userId, ambience, text, emotion, keywords, summary, createdAt
+      FROM journal_entries
+      WHERE userId = ?
+      ORDER BY createdAt DESC
+    `);
+    
+    let entries = stmt.all(userId);
+    
+    // Parse keywords JSON
+    entries = entries.map(entry => ({
+      ...entry,
+      keywords: entry.keywords ? JSON.parse(entry.keywords) : []
+    }));
+    
+    // Cache the result
+    cache.set(cacheKey, entries);
+    
+    res.json(entries);
+  } catch (error) {
+    console.error('Error fetching entries:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// 3. Analyze Text with LLM
+app.post('/api/journal/analyze', async (req, res) => {
+  try {
+    const { text } = req.body;
+    
+    if (!text) {
+      return res.status(400).json({ error: 'Missing required field: text' });
+    }
+
+    // Check cache first (cache based on text hash)
+    const cacheKey = `analysis_${Buffer.from(text).toString('base64').slice(0, 50)}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      return res.json({ ...cached, cached: true });
+    }
+
+    const analysis = await analyzeEmotionWithLLM(text);
+    
+    // Cache the result
+    cache.set(cacheKey, analysis);
+    
+    res.json(analysis);
+  } catch (error) {
+    console.error('Error analyzing text:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// 4. Get User Insights
+app.get('/api/journal/insights/:userId', (req, res) => {
+  try {
+    const { userId } = req.params;
+    
+    // Check cache first
+    const cacheKey = `insights_${userId}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+    
+    // Get total entries
+    const totalStmt = db.prepare(`
+      SELECT COUNT(*) as count FROM journal_entries WHERE userId = ?
+    `);
+    const { count: totalEntries } = totalStmt.get(userId);
+    
+    // Get top emotion
+    const emotionStmt = db.prepare(`
+      SELECT emotion, COUNT(*) as count
+      FROM journal_entries
+      WHERE userId = ? AND emotion IS NOT NULL
+      GROUP BY emotion
+      ORDER BY count DESC
+      LIMIT 1
+    `);
+    const topEmotionRow = emotionStmt.get(userId);
+    const topEmotion = topEmotionRow ? topEmotionRow.emotion : 'unknown';
+    
+    // Get most used ambience
+    const ambienceStmt = db.prepare(`
+      SELECT ambience, COUNT(*) as count
+      FROM journal_entries
+      WHERE userId = ?
+      GROUP BY ambience
+      ORDER BY count DESC
+      LIMIT 1
+    `);
+    const ambienceRow = ambienceStmt.get(userId);
+    const mostUsedAmbience = ambienceRow ? ambienceRow.ambience : 'unknown';
+    
+    // Get recent keywords (last 10 entries)
+    const keywordsStmt = db.prepare(`
+      SELECT keywords
+      FROM journal_entries
+      WHERE userId = ? AND keywords IS NOT NULL
+      ORDER BY createdAt DESC
+      LIMIT 10
+    `);
+    const keywordRows = keywordsStmt.all(userId);
+    
+    const allKeywords = [];
+    keywordRows.forEach(row => {
+      if (row.keywords) {
+        const parsed = JSON.parse(row.keywords);
+        allKeywords.push(...parsed);
+      }
+    });
+    
+    // Get unique recent keywords (top 5)
+    const keywordFreq = {};
+    allKeywords.forEach(kw => {
+      keywordFreq[kw] = (keywordFreq[kw] || 0) + 1;
+    });
+    
+    const recentKeywords = Object.entries(keywordFreq)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([kw]) => kw);
+    
+    const insights = {
+      totalEntries,
+      topEmotion,
+      mostUsedAmbience,
+      recentKeywords
+    };
+    
+    // Cache the result
+    cache.set(cacheKey, insights);
+    
+    res.json(insights);
+  } catch (error) {
+    console.error('Error generating insights:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Health check endpoint
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    status: 'ok', 
+    database: db.open ? 'connected' : 'disconnected',
+    cache: cache.getStats()
+  });
+});
+
+// Serve static files from React build in production
+if (process.env.NODE_ENV === 'production') {
+  app.use(express.static(path.join(__dirname, 'client/build')));
+  
+  app.get('*', (req, res) => {
+    res.sendFile(path.join(__dirname, 'client/build/index.html'));
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+  console.log(`Database: ${db.name}`);
+  console.log(`API available at http://localhost:${PORT}/api`);
+});
+
+// Graceful shutdown
+process.on('SIGTERM', () => {
+  db.close();
+  process.exit(0);
+});
